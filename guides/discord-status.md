@@ -281,7 +281,30 @@ def _fetch_codex_usage() -> dict | None:
         return None
 ```
 
-> 💡 **schema 確認**：第一次跑時 endpoint 回傳的 JSON 結構建議 `print(json.dumps(data, indent=2))` 看一遍，再對應到 Step 6 的解析邏輯。社群觀察到的欄位名包括 `primary_window` / `secondary_window` 或 `five_hour_limit` / `weekly_limit`，**不同 codex-cli 版本可能不同**。
+> 💡 **schema 實測（2026-04-25 codex-cli 0.121.0）**：
+>
+> ```json
+> {
+>   "user_id": "user-...",
+>   "email": "you@example.com",
+>   "plan_type": "plus",                    ← lowercase
+>   "rate_limit": {                         ← ⚠️ 有這層 wrapper！
+>     "primary_window": {                   ← 5 小時窗
+>       "used_percent": 0,                  ← 0-100 整數
+>       "limit_window_seconds": 18000,
+>       "reset_after_seconds": 18000,       ← 直接給秒數，最好用
+>       "reset_at": 1777148516              ← Unix timestamp UTC
+>     },
+>     "secondary_window": { ... }           ← 7 天 / 週窗
+>   },
+>   "credits": { ... },
+>   "spend_control": { ... }
+> }
+> ```
+>
+> 第一次跑建議 `print(json.dumps(data, indent=2))` 確認 schema 是否仍長這樣。Step 6 的解析邏輯已對齊此結構，並加 fallback 兼容未來版本變化。
+>
+> ⚠️ **Token 過期注意**：Codex JWT access token 壽命短（數小時內），需要 codex CLI 跑過才會 refresh 寫回 auth.json。如果 Bot 跑在 VPS 但只有 Mac 跑 codex CLI → access token 會過期 → endpoint 回 401 `token_expired`。短期解：定期手動同步 `~/.codex/auth.json` 到 VPS；長期解：見「七、限制與未來考量」7-5。
 
 ---
 
@@ -335,6 +358,22 @@ def _format_countdown_unix(resets_unix: int | None, mode: str) -> str:
         return _format_countdown_iso(reset_dt.isoformat(), mode)
     except Exception:
         return "?"
+
+
+def _format_countdown_seconds(seconds: int | None, mode: str) -> str:
+    """秒數 → 同上格式（Codex `reset_after_seconds` 直接拿來用最簡單）。"""
+    if seconds is None:
+        return "--"
+    try:
+        secs = max(0, int(seconds))
+        if mode == "5H":
+            h, m = secs // 3600, (secs % 3600) // 60
+            return f"{h:02d}h {m:02d}m 後重置"
+        else:  # 7D / weekly
+            d, h = secs // 86400, (secs % 86400) // 3600
+            return f"{d:02d}d {h:02d}h 後重置"
+    except Exception:
+        return "?"
 ```
 
 ---
@@ -368,28 +407,40 @@ def _render_claude_section(usage: dict) -> list[str]:
 
 def _render_codex_section(usage: dict) -> list[str]:
     """Codex 段落 — primary (5H) + secondary (週) 進度條。
-    schema 隨版本可能調整，這裡寫成相對寬容的解析。"""
+
+    實測 schema（2026-04-25 codex-cli 0.121.0）：
+      usage["plan_type"]                     ← lowercase, e.g. "plus"
+      usage["rate_limit"]["primary_window"]  ← 5H 窗
+      usage["rate_limit"]["secondary_window"]← 7D / 週窗
+        ├─ used_percent (0-100 整數)
+        └─ reset_after_seconds (秒，最直接好用)
+    寫成寬容解析以兼容未來 schema 調整。
+    """
     lines = []
-    plan = (usage.get("planType") or usage.get("plan_type") or "").title() or "?"
+    plan = (usage.get("plan_type") or usage.get("planType") or "").title() or "?"
     lines.append(f"🟢 **Codex {plan} 訂閱**" if plan != "?" else "🟢 **Codex 訂閱**")
 
-    # 兼容多種 schema 命名
-    primary = usage.get("primary_window") or usage.get("five_hour") or {}
-    secondary = usage.get("secondary_window") or usage.get("weekly") or {}
+    # 真實 schema 有 rate_limit wrapper；fallback 到頂層兼容舊版
+    rl = usage.get("rate_limit") or {}
+    primary = rl.get("primary_window") or usage.get("primary_window") or usage.get("five_hour") or {}
+    secondary = rl.get("secondary_window") or usage.get("secondary_window") or usage.get("weekly") or {}
 
     bar_lines = []
     for bucket, label, mode in [(primary, "5H", "5H"), (secondary, "7D", "7D")]:
-        # 兼容 utilization (0-1) / used_percent (0-100) 兩種寫法
+        # used_percent (0-100 整數) / utilization (0-1 浮點) 兩種兼容
         raw = bucket.get("used_percent") or bucket.get("usedPercent") or bucket.get("utilization", 0)
         util = int(round(raw if raw > 1 else raw * 100)) if bucket else 0
 
-        # 兼容 resets_at (ISO) / resetsAt (Unix) 兩種寫法
-        resets_iso = bucket.get("resets_at") or bucket.get("reset_at")
-        resets_unix = bucket.get("resetsAt") or bucket.get("reset")
-        if resets_iso:
-            countdown = _format_countdown_iso(resets_iso, mode)
-        elif resets_unix:
-            countdown = _format_countdown_unix(resets_unix, mode)
+        # 倒數時間優先級：reset_after_seconds (最直接) → reset_at (Unix) → resets_at (ISO)
+        reset_after = bucket.get("reset_after_seconds")
+        reset_unix = bucket.get("reset_at") or bucket.get("resetsAt")
+        reset_iso = bucket.get("resets_at")
+        if reset_after is not None:
+            countdown = _format_countdown_seconds(reset_after, mode)
+        elif reset_unix:
+            countdown = _format_countdown_unix(reset_unix, mode)
+        elif reset_iso:
+            countdown = _format_countdown_iso(reset_iso, mode)
         else:
             countdown = "--"
 
@@ -612,6 +663,27 @@ Discord 單訊息上限 2000 字。Claude + Codex 兩段並列訊息約 500 字�
 
 Claude 用 `5H + 7D`、Codex 用 `5H + 週` — 「7D」跟「週」可能略有差異（Anthropic 是滾動 7 天，OpenAI 是日曆週？）。本指南把兩個都 label 成「7D」維持視覺一致，實際語意以各家定義為準。
 
+### 7-5 Codex token refresh 問題（VPS 部署的關鍵限制）
+
+Codex JWT access token 壽命短（**數小時內**，實測未過 5h 就會失效），需要 codex CLI 跑過才會 refresh 寫回 `~/.codex/auth.json`（CLI 用 refresh_token silent 換新 access_token）。
+
+**問題場景**：
+- Bot 在 VPS 跑 24/7
+- 但 codex CLI 只在你 Mac 上跑（VPS 沒裝）
+- → VPS 的 `~/.codex/auth.json` 永遠不會 refresh
+- → endpoint 回 401 `token_expired`
+
+**短期解**：
+- 你在 Mac 偶爾跑 `codex` 觸發 refresh（auth.json 會自動更新）
+- 用 cron 或 launchd 定期 sync：`rsync -e ssh ~/.codex/auth.json vps:~/.codex/auth.json`
+
+**長期解（推薦）**：
+- VPS 也裝 codex CLI（`npm install -g @openai/codex` 或對應 binary）
+- VPS cron 每 1 小時跑 `codex --version`（觸發 silent refresh）
+- 或在 Bot 端寫 OAuth refresh 邏輯（讀 refresh_token + 打 token endpoint）
+
+⚠️ **本指南不含 refresh 實作** — 屬於下一階段擴充。第一版 Bot 跑通後再決定要走短期 / 長期解。
+
 ---
 
 ## 八、給 AI 的執行 Checklist
@@ -622,7 +694,7 @@ Claude 用 `5H + 7D`、Codex 用 `5H + 週` — 「7D」跟「週」可能略有
 - [ ] **Step 2**：bot.py 已加路徑常數 + cache 變數
 - [ ] **Step 3**：加 `_fetch_claude_usage`（如果使用者有 Claude 訂閱）
 - [ ] **Step 4**：加 `_fetch_codex_usage`（如果使用者有 Codex 訂閱）
-- [ ] **Step 5**：加 `_progress_bar_ansi` + `_format_countdown_iso` + `_format_countdown_unix`
+- [ ] **Step 5**：加 `_progress_bar_ansi` + `_format_countdown_iso` + `_format_countdown_unix` + `_format_countdown_seconds`
 - [ ] **Step 6**：加 `_render_claude_section` + `_render_codex_section` + `get_usage_status`
 - [ ] **Step 7**：在 `on_message` handler 最前面加 `/status` 攔截快路徑
 - [ ] **Step 8**：請使用者實測 — 在 Discord 輸入 `/status`，看到進度條訊息即成功
