@@ -1,46 +1,53 @@
-# Discord `/status` 指令實作指南 — 在 Discord 即時查 Claude Code 訂閱用量
+# Discord `/status` 指令實作指南 — 在 Discord 即時查 AI 訂閱用量（Claude Code + Codex）
 
-> **這份文件設計給 AI 讀**。把整份貼給 Claude Code / Cursor / ChatGPT 等 AI 助手，告訴它「請依照這份指南幫我在我的 Discord Bot 加上 /status 功能」，AI 能完整照做。
+> **這份文件設計給 AI 讀**。把整份貼給 Claude Code / Cursor / Codex 等 AI 助手，告訴它「請依照這份指南幫我在我的 Discord Bot 加上 /status 功能」，AI 能完整照做。
 >
-> **版本**：2026-04-25
+> **版本**：2026-04-25 v2（v1 只支援 Claude Code，v2 增加 Codex 支援 + 自動偵測機制）
 > **作者**：Tiffany + Whisper（Claude Sonnet 4.6）
-> **適用對象**：擁有 Claude Pro / Max 訂閱、有自架 Discord Bot 並想在 Discord 即時查訂閱用量的開發者
+> **適用對象**：擁有 Claude Pro/Max 或 Codex Plus/Pro 訂閱（**至少一個**即可，兩個都有自動同時顯示）、有自架 Discord Bot 想在 Discord 即時查訂閱用量的開發者
 
 ---
 
 ## 一、TL;DR — 這個功能做什麼
 
-在 Discord 任何頻道輸入 `/status` 或 `!status`，Bot 立即回覆：
+在 Discord 任何頻道輸入 `/status` 或 `!status`，Bot 立即回覆當前 AI 訂閱的用量（5 小時 + 7 天 / 週用量百分比 + 重置倒數）：
 
 ```
 ## 🐋 Whisper 狀態
-🔐 認證：Claude Max 訂閱
-🤖 模型：claude-sonnet-4-6
-👑 用量：
-```ansi
+
+🟣 Claude Max 訂閱
   ➤ 5H  ████░░░░░░  42%  ·  03h 15m 後重置
   ➤ 7D  █████████░  87%  ·  02d 18h 後重置
+
+🟢 Codex Pro 訂閱
+  ➤ 5H  ███░░░░░░░  31%  ·  02h 45m 後重置
+  ➤ 7D  ██████░░░░  62%  ·  04d 03h 後重置
 ```
 
-**核心價值**：不用打開瀏覽器登入 claude.ai，在 Discord 一句話查到當前 5 小時 / 7 天用量百分比 + 重置倒數。對重度用戶（每天跑 Claude Code 多 session）很實用。
+**核心價值**：不用打開瀏覽器登入 claude.ai / chatgpt.com，在 Discord 一句話查到當前用量 + 重置倒數。對重度用戶（每天多 session）很實用。
 
-**底層原理**：Claude 訂閱用 OAuth 認證，有一個**未公開**的 endpoint `/api/oauth/usage` 會回傳 5H / 7D utilization。Bot 直接打這個 endpoint 渲染進度條。
+**底層原理**：Claude / Codex 訂閱都用 OAuth 認證，各自有一個**未公開**的 endpoint 會回傳 5H / 7D（或週）utilization。Bot 直接打這兩個 endpoint 渲染進度條。**自動偵測**機制 — 哪個訂閱的 credentials 存在就顯示哪個段，不存在就跳過。
 
 ---
 
 ## 二、前置條件（Prerequisites）
 
-開始前確認你有以下：
+### 2-1 至少一個 AI 訂閱（兩家不衝突，全有也行）
 
-| 項目 | 為什麼需要 | 怎麼確認 |
-|---|---|---|
-| **Claude Pro 或 Max 訂閱** | OAuth endpoint 只有訂閱用戶能呼叫 | claude.ai 登入後右上角看是 Pro / Max / Free |
-| **Claude Code 已登入訂閱帳號** | 拿到 `~/.claude/.credentials.json` 含 OAuth token | 跑 `cat ~/.claude/.credentials.json` 看到 `claudeAiOauth.accessToken` |
-| **Discord Bot 已上線** | 收 / 發訊息的 runtime | 你的 Bot 能在 Discord 回應一般訊息 |
-| **Python 3.10+** | 用 `urllib`、`asyncio`、`discord.py` | `python3 --version` |
-| **`discord.py` 套件** | Discord Bot 框架 | `pip install discord.py` |
+| 訂閱 | 為什麼需要 | OAuth credentials 路徑 | 怎麼確認 |
+|---|---|---|---|
+| **Claude Pro / Max** | 才有 Anthropic OAuth endpoint 可打 | `~/.claude/.credentials.json` | claude.ai 登入後右上角看是 Pro / Max / Free |
+| **Codex Plus / Pro** | 才有 OpenAI Codex usage endpoint 可打 | `~/.codex/auth.json` | chatgpt.com 訂閱頁看 Plus / Pro / Free |
 
-> ⚠️ **重要**：OAuth endpoint `/api/oauth/usage` 是 **Anthropic 未公開 API**，未來可能變更或關閉。本指南撰寫時（2026-04）可用。
+### 2-2 通用前置
+
+| 項目 | 為什麼需要 |
+|---|---|
+| **Discord Bot 已上線** | 收 / 發訊息的 runtime |
+| **Python 3.10+** | 用 `urllib`、`asyncio`、`discord.py` |
+| **`discord.py` 套件** | Discord Bot 框架（`pip install discord.py`） |
+
+> ⚠️ **重要**：兩家 endpoint（`/api/oauth/usage` 和 `/backend-api/wham/usage`）都是**未公開 API**，未來可能變更或關閉。本指南撰寫時（2026-04）可用，社群多個工具（codex-quota / CodexBar / codex-limit / coding_agent_usage_tracker）都驗證過實作可行。
 
 ---
 
@@ -53,33 +60,37 @@ Discord Bot (bot.py) 攔截訊息
     ↓
 不走 LLM subprocess（純函式快路徑）
     ↓
-讀 ~/.claude/.credentials.json 拿 OAuth accessToken
+平行 / 依序檢查兩家 credentials：
+  ├── ~/.claude/.credentials.json 存在？
+  │     └── 是 → GET https://api.anthropic.com/api/oauth/usage
+  │             headers: Authorization Bearer <token>
+  │                      anthropic-beta: oauth-2025-04-20
+  │
+  └── ~/.codex/auth.json 存在？
+        └── 是 → GET https://chatgpt.com/backend-api/wham/usage
+                headers: Authorization Bearer <token>
     ↓
-GET https://api.anthropic.com/api/oauth/usage
-  Headers:
-    Authorization: Bearer <accessToken>
-    anthropic-beta: oauth-2025-04-20
+解析回傳 JSON：five_hour / seven_day（Claude）或 primary_window / secondary_window（Codex）
     ↓
-解析回傳 JSON：five_hour / seven_day 各含 utilization + resets_at
+渲染各自 ANSI 彩色進度條 + 倒數重置時間
     ↓
-渲染 ANSI 彩色進度條 + 倒數重置時間
-    ↓
-回覆 Discord 訊息
+組合「兩段並列」回覆 Discord 訊息
 ```
 
 **關鍵設計決策**：
 
-1. **不走 `claude -p` subprocess**：`/status` 是純資訊查詢，走 LLM 浪費 token + 慢（10s+）。直接 Python 函式 → 200ms 回應
-2. **快取 90 秒**：避免使用者狂按 `/status` 撞 rate limit
-3. **錯誤處理 graceful**：rate limit 時回傳上次快取；API fail 時回 fallback 訊息
+1. **不走 `claude -p` / `codex` subprocess**：`/status` 是純資訊查詢，走 LLM 浪費 token + 慢（10s+）。直接 Python 函式 → 200ms 回應
+2. **快取 90 秒（各自獨立 cache）**：避免使用者狂按 `/status` 撞 rate limit
+3. **錯誤處理 graceful**：rate limit 時回傳上次快取；API fail 時該段顯示「取得失敗」但另一段不受影響
+4. **自動偵測**：credentials 不存在的家直接跳過該段顯示 — 食譜對「只有一家訂閱」的人也適用
 
 ---
 
 ## 四、Step-by-Step 實作
 
-### Step 1：確認 OAuth credentials 已就位
+### Step 1：確認 OAuth credentials 已就位（你有訂閱的那家）
 
-在 Bot 跑的環境（你的伺服器 / 本機）執行：
+#### Claude（如果你有 Pro/Max 訂閱）
 
 ```bash
 cat ~/.claude/.credentials.json
@@ -98,25 +109,51 @@ cat ~/.claude/.credentials.json
 }
 ```
 
-**如果檔案不存在**（headless server 常見）：
-
-- **本機 Mac**：跑 `claude` 一次，會跳瀏覽器 OAuth 流程，登入後 credentials 自動寫入
-- **VPS / headless**：先在本機 Mac 完成登入，再用 Python 一次性把 credentials 傳到 VPS：
+#### Codex（如果你有 Plus/Pro 訂閱）
 
 ```bash
-# 在本機 Mac（不要用 cat 印 token，避免外洩）
+cat ~/.codex/auth.json
+```
+
+期望看到結構（**不要把 token 貼出去！**），實際 schema 隨 codex CLI 版本可能微調：
+
+```json
+{
+  "tokens": {
+    "access_token": "...",
+    "id_token": "...",
+    "refresh_token": "..."
+  },
+  "OPENAI_API_KEY": null,
+  "last_refresh": "..."
+}
+```
+
+**如果檔案不存在**：
+
+- **本機 Mac/Linux 互動環境**：跑 `claude`（Claude）或 `codex`（OpenAI）一次，會跳瀏覽器 OAuth 流程，登入後 credentials 自動寫入
+- **VPS / headless server**：先在本機完成登入，再用 Python 一次性把 credentials 傳到 VPS：
+
+```bash
+# Claude credentials 從 macOS keychain 傳 VPS（不要 cat 印 token，避免外洩）
 python3 -c "
 import base64, subprocess
 out = subprocess.check_output(['security', 'find-generic-password', '-s', 'Claude Code-credentials', '-w'])
 print(base64.b64encode(out.strip()).decode())
 " | ssh your-vps "base64 -d > ~/.claude/.credentials.json && chmod 600 ~/.claude/.credentials.json"
+
+# Codex credentials 直接從本機 ~/.codex/auth.json 傳 VPS
+python3 -c "
+import base64
+print(base64.b64encode(open('$HOME/.codex/auth.json', 'rb').read()).decode())
+" | ssh your-vps "mkdir -p ~/.codex && base64 -d > ~/.codex/auth.json && chmod 600 ~/.codex/auth.json"
 ```
 
 > ⚠️ **安全鐵則**：不要 `cat` 然後 echo / paste / 寫進 git，credentials 含長期 token。任何 print token 的命令都不要做。
 
 ---
 
-### Step 2：bot.py 加用量查詢 helper
+### Step 2：bot.py 加 imports + cache 變數
 
 在 `bot.py` 頂部 imports 區加（如果還沒有）：
 
@@ -131,30 +168,44 @@ import logging
 logger = logging.getLogger(__name__)
 ```
 
-然後加用量查詢區塊：
+加路徑常數 + 各自獨立 cache：
 
 ```python
-# ── 用量查詢（/status 用） ──────────────────────────────────
+# ── 用量查詢路徑 ────────────────────────────────────────────
 
-CREDENTIALS_PATH = os.path.expanduser("~/.claude/.credentials.json")
+CLAUDE_CREDENTIALS_PATH = os.path.expanduser("~/.claude/.credentials.json")
+CODEX_AUTH_PATH = os.path.expanduser("~/.codex/auth.json")
 
 # 90 秒 cache，避免狂按 /status 撞 rate limit
-_usage_cache: dict = {}
-_usage_cache_ts: float = 0.0
 _USAGE_CACHE_TTL = 90
 
+# Claude
+_claude_cache: dict = {}
+_claude_cache_ts: float = 0.0
 
-def _fetch_oauth_usage() -> dict | None:
-    """打 oauth/usage endpoint 拿 5H/7D 用量。失敗回 None 或上次快取。"""
-    global _usage_cache, _usage_cache_ts
+# Codex
+_codex_cache: dict = {}
+_codex_cache_ts: float = 0.0
+```
+
+---
+
+### Step 3：Claude 用量 fetch helper
+
+```python
+def _fetch_claude_usage() -> dict | None:
+    """打 Anthropic oauth/usage endpoint 拿 5H/7D 用量。失敗回 None 或上次快取。"""
+    global _claude_cache, _claude_cache_ts
     now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
 
-    # 還在 cache 期內 → 直接回上次結果
-    if _usage_cache and now_ts - _usage_cache_ts < _USAGE_CACHE_TTL:
-        return _usage_cache
+    if _claude_cache and now_ts - _claude_cache_ts < _USAGE_CACHE_TTL:
+        return _claude_cache
+
+    if not os.path.exists(CLAUDE_CREDENTIALS_PATH):
+        return None
 
     try:
-        creds = json.loads(open(CREDENTIALS_PATH).read())
+        creds = json.loads(open(CLAUDE_CREDENTIALS_PATH).read())
         token = creds.get("claudeAiOauth", {}).get("accessToken", "")
         if not token:
             return None
@@ -168,121 +219,224 @@ def _fetch_oauth_usage() -> dict | None:
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read())
-            _usage_cache = data
-            _usage_cache_ts = now_ts
+            _claude_cache = data
+            _claude_cache_ts = now_ts
             return data
 
     except urllib.error.HTTPError as e:
         if e.code == 429:
-            # Rate limit → 回上次快取（如果有），保住基本可用性
-            logger.warning("oauth/usage rate limited, 回傳快取值")
-            return _usage_cache or None
-        logger.error(f"oauth/usage HTTP error: {e.code}")
+            logger.warning("Claude oauth/usage rate limited, 回傳快取值")
+            return _claude_cache or None
+        logger.error(f"Claude oauth/usage HTTP error: {e.code}")
         return None
     except Exception as e:
-        logger.error(f"oauth/usage 呼叫失敗: {e}")
+        logger.error(f"Claude oauth/usage 呼叫失敗: {e}")
         return None
 ```
 
 ---
 
-### Step 3：加進度條 + 倒數渲染
+### Step 4：Codex 用量 fetch helper
 
-在 helper 下面加：
+```python
+def _fetch_codex_usage() -> dict | None:
+    """打 OpenAI Codex wham/usage endpoint 拿 5H/週用量。失敗回 None 或上次快取。"""
+    global _codex_cache, _codex_cache_ts
+    now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
+
+    if _codex_cache and now_ts - _codex_cache_ts < _USAGE_CACHE_TTL:
+        return _codex_cache
+
+    if not os.path.exists(CODEX_AUTH_PATH):
+        return None
+
+    try:
+        creds = json.loads(open(CODEX_AUTH_PATH).read())
+        # 注意：Codex auth.json schema 隨 codex-cli 版本可能調整
+        # 實際路徑可能是 creds["tokens"]["access_token"] 或 creds["accessToken"]
+        # 第一次跑時建議 print(json.dumps(creds, indent=2)) 確認
+        tokens = creds.get("tokens") or creds
+        token = tokens.get("access_token") or tokens.get("accessToken", "")
+        if not token:
+            return None
+
+        req = urllib.request.Request(
+            "https://chatgpt.com/backend-api/wham/usage",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read())
+            _codex_cache = data
+            _codex_cache_ts = now_ts
+            return data
+
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            logger.warning("Codex wham/usage rate limited, 回傳快取值")
+            return _codex_cache or None
+        logger.error(f"Codex wham/usage HTTP error: {e.code}")
+        return None
+    except Exception as e:
+        logger.error(f"Codex wham/usage 呼叫失敗: {e}")
+        return None
+```
+
+> 💡 **schema 確認**：第一次跑時 endpoint 回傳的 JSON 結構建議 `print(json.dumps(data, indent=2))` 看一遍，再對應到 Step 6 的解析邏輯。社群觀察到的欄位名包括 `primary_window` / `secondary_window` 或 `five_hour_limit` / `weekly_limit`，**不同 codex-cli 版本可能不同**。
+
+---
+
+### Step 5：進度條 + 倒數渲染（Claude / Codex 共用）
 
 ```python
 def _progress_bar_ansi(util: int, width: int = 10) -> str:
     """渲染 Discord ANSI code block 用的彩色進度條。
-    
-    util 0-100，按百分比染色：青 → 綠 → 黃 → 紅。
-    """
+    util 0-100，按百分比染色：青 → 綠 → 黃 → 紅。"""
     filled = round(util / 100 * width)
     empty = width - filled
     bar = ""
     for i in range(filled):
         pos = i / max(width - 1, 1)
         if pos < 0.3:
-            bar += "[36m█"   # 青藍 (low usage)
+            bar += "[36m█"   # 青藍
         elif pos < 0.55:
-            bar += "[32m█"   # 綠
+            bar += "[32m█"   # 綠
         elif pos < 0.75:
-            bar += "[33m█"   # 黃
+            bar += "[33m█"   # 黃
         else:
-            bar += "[31m█"   # 紅 (high usage)
-    bar += f"[30m{'░' * empty}[0m"  # 灰色空格
+            bar += "[31m█"   # 紅
+    bar += f"[30m{'░' * empty}[0m"
     return bar
 
 
-def _format_countdown(resets_at: str | None, mode: str) -> str:
-    """把 ISO 8601 時間轉成「Xh Ym 後重置」/ 「Xd Yh 後重置」。"""
+def _format_countdown_iso(resets_at: str | None, mode: str) -> str:
+    """ISO 8601 → 「Xh Ym 後重置」/「Xd Yh 後重置」。"""
     if not resets_at:
         return "--"
     try:
         reset_dt = datetime.datetime.fromisoformat(resets_at.replace("Z", "+00:00"))
         now_utc = datetime.datetime.now(datetime.timezone.utc)
-        delta = reset_dt - now_utc
-        secs = max(0, int(delta.total_seconds()))
+        secs = max(0, int((reset_dt - now_utc).total_seconds()))
         if mode == "5H":
             h, m = secs // 3600, (secs % 3600) // 60
             return f"{h:02d}h {m:02d}m 後重置"
-        else:  # 7D
+        else:  # 7D / weekly
             d, h = secs // 86400, (secs % 86400) // 3600
             return f"{d:02d}d {h:02d}h 後重置"
+    except Exception:
+        return "?"
+
+
+def _format_countdown_unix(resets_unix: int | None, mode: str) -> str:
+    """Unix timestamp → 同上格式（Codex 可能用 Unix 而非 ISO）。"""
+    if not resets_unix:
+        return "--"
+    try:
+        reset_dt = datetime.datetime.fromtimestamp(resets_unix, tz=datetime.timezone.utc)
+        return _format_countdown_iso(reset_dt.isoformat(), mode)
     except Exception:
         return "?"
 ```
 
 ---
 
-### Step 4：組裝完整 status 訊息
+### Step 6：組裝完整 status 訊息
 
 ```python
-def get_usage_status() -> str:
-    """組合完整 /status 回覆訊息（給 Discord 用 markdown + ansi code block）。"""
-    lines = ["## 🐋 Whisper 狀態"]
-
-    # 認證資訊
-    model = os.getenv("CLAUDE_MODEL", "claude-sonnet-4-6")
+def _render_claude_section(usage: dict) -> list[str]:
+    """Claude 段落 — 5H + 7D 進度條。"""
+    lines = []
     try:
-        creds = json.loads(open(CREDENTIALS_PATH).read())
-        oauth = creds.get("claudeAiOauth", {})
-        sub = oauth.get("subscriptionType", "unknown").title()
-        lines.append(f"🔐 認證：Claude {sub} 訂閱")
+        creds = json.loads(open(CLAUDE_CREDENTIALS_PATH).read())
+        sub = creds.get("claudeAiOauth", {}).get("subscriptionType", "unknown").title()
+        lines.append(f"🟣 **Claude {sub} 訂閱**")
     except Exception:
-        lines.append("🔐 認證：讀取失敗")
+        lines.append("🟣 **Claude 訂閱**")
 
-    lines.append(f"🤖 模型：{model}")
-    lines.append("👑 用量：")
-
-    # 用量進度條
-    usage = _fetch_oauth_usage()
     bar_lines = []
-    if usage:
-        five = usage.get("five_hour") or {}
-        seven = usage.get("seven_day") or {}
-        for bucket, label, mode in [(five, "5H", "5H"), (seven, "7D", "7D")]:
-            util = int(round(bucket.get("utilization", 0))) if bucket else 0
-            resets_at = bucket.get("resets_at") if bucket else None
-            bar = _progress_bar_ansi(util)
-            countdown = _format_countdown(resets_at, mode) if bucket else "未開放"
-            bar_lines.append(f"  ➤ {label}  {bar}  {util:3d}%  ·  {countdown}")
-    else:
-        bar_lines.append("  取得失敗，請至 claude.ai 查看")
+    five = usage.get("five_hour") or {}
+    seven = usage.get("seven_day") or {}
+    for bucket, label, mode in [(five, "5H", "5H"), (seven, "7D", "7D")]:
+        util = int(round(bucket.get("utilization", 0))) if bucket else 0
+        resets_at = bucket.get("resets_at") if bucket else None
+        bar = _progress_bar_ansi(util)
+        countdown = _format_countdown_iso(resets_at, mode) if bucket else "Pro 未開放"
+        bar_lines.append(f"  ➤ {label}  {bar}  {util:3d}%  ·  {countdown}")
 
     lines.append("```ansi\n" + "\n\n".join(bar_lines) + "\n```")
+    return lines
+
+
+def _render_codex_section(usage: dict) -> list[str]:
+    """Codex 段落 — primary (5H) + secondary (週) 進度條。
+    schema 隨版本可能調整，這裡寫成相對寬容的解析。"""
+    lines = []
+    plan = (usage.get("planType") or usage.get("plan_type") or "").title() or "?"
+    lines.append(f"🟢 **Codex {plan} 訂閱**" if plan != "?" else "🟢 **Codex 訂閱**")
+
+    # 兼容多種 schema 命名
+    primary = usage.get("primary_window") or usage.get("five_hour") or {}
+    secondary = usage.get("secondary_window") or usage.get("weekly") or {}
+
+    bar_lines = []
+    for bucket, label, mode in [(primary, "5H", "5H"), (secondary, "7D", "7D")]:
+        # 兼容 utilization (0-1) / used_percent (0-100) 兩種寫法
+        raw = bucket.get("used_percent") or bucket.get("usedPercent") or bucket.get("utilization", 0)
+        util = int(round(raw if raw > 1 else raw * 100)) if bucket else 0
+
+        # 兼容 resets_at (ISO) / resetsAt (Unix) 兩種寫法
+        resets_iso = bucket.get("resets_at") or bucket.get("reset_at")
+        resets_unix = bucket.get("resetsAt") or bucket.get("reset")
+        if resets_iso:
+            countdown = _format_countdown_iso(resets_iso, mode)
+        elif resets_unix:
+            countdown = _format_countdown_unix(resets_unix, mode)
+        else:
+            countdown = "--"
+
+        bar = _progress_bar_ansi(util)
+        bar_lines.append(f"  ➤ {label}  {bar}  {util:3d}%  ·  {countdown}")
+
+    lines.append("```ansi\n" + "\n\n".join(bar_lines) + "\n```")
+    return lines
+
+
+def get_usage_status() -> str:
+    """組合完整 /status 回覆訊息（自動偵測有哪些訂閱、上下並列）。"""
+    lines = ["## 🐋 Whisper 狀態"]
+
+    has_claude = os.path.exists(CLAUDE_CREDENTIALS_PATH)
+    has_codex = os.path.exists(CODEX_AUTH_PATH)
+
+    if not has_claude and not has_codex:
+        lines.append("⚠️ 沒偵測到 Claude 或 Codex 訂閱憑證，請先在本機跑 `claude` 或 `codex` 完成 OAuth 登入。")
+        return "\n".join(lines)
+
+    # Claude 段
+    if has_claude:
+        usage = _fetch_claude_usage()
+        if usage:
+            lines.extend(_render_claude_section(usage))
+        else:
+            lines.append("🟣 **Claude 訂閱** — 取得用量失敗（檢查 token 是否過期）")
+
+    # Codex 段
+    if has_codex:
+        usage = _fetch_codex_usage()
+        if usage:
+            lines.extend(_render_codex_section(usage))
+        else:
+            lines.append("🟢 **Codex 訂閱** — 取得用量失敗（檢查 token 是否過期）")
+
     return "\n".join(lines)
 ```
 
 ---
 
-### Step 5：在 Discord message handler 攔截 `/status`
-
-在你的 `on_message` event handler 加快路徑（**放在 `claude -p` subprocess 之前**）：
+### Step 7：在 Discord message handler 攔截 `/status`
 
 ```python
 @client.event
 async def on_message(message: discord.Message):
-    # 過濾 Bot 自己的訊息
     if message.author == client.user:
         return
 
@@ -291,7 +445,6 @@ async def on_message(message: discord.Message):
     # /status 快路徑（不走 LLM）
     if content.strip().lower() in ["/status", "!status"]:
         try:
-            # async 環境用 executor 跑同步函式（避免 block event loop）
             import asyncio
             loop = asyncio.get_event_loop()
             status_msg = await loop.run_in_executor(None, get_usage_status)
@@ -306,13 +459,15 @@ async def on_message(message: discord.Message):
 
 ---
 
-### Step 6：測試
+### Step 8：測試
 
-1. **本機跑 Bot**：`python3 src/bot.py`（或你 Bot 啟動方式）
-2. **在 Discord 任意頻道**輸入 `/status`
-3. **預期看到**：類似前面 TL;DR 的進度條訊息
-4. **沒看到 ANSI 顏色？** Discord 桌面 / Web 支援 ANSI code block，但**手機 app 顯示的是純文字**（無顏色）— 這是 Discord 限制，無解，文字本身仍可讀
-5. **看到 401 錯誤？** 檢查 `anthropic-beta: oauth-2025-04-20` header 是否有加（漏這個是最常見坑）
+1. 跑 Bot
+2. 在 Discord 輸入 `/status`
+3. 預期看到：
+   - 兩家訂閱都有 → 兩段並列（Claude 上 / Codex 下）
+   - 只一家訂閱 → 只顯示有的那段
+   - 都沒有 → 提示「沒偵測到憑證」
+4. **第一次跑可能卡 schema 不對**（特別是 Codex）— 在 `_fetch_codex_usage` 加 `print(json.dumps(data, indent=2))` 看 raw response，對應調整 `_render_codex_section` 的欄位名
 
 ---
 
@@ -320,11 +475,11 @@ async def on_message(message: discord.Message):
 
 ### 5-1 加月費用顯示（需要 Admin API Key）
 
-OAuth endpoint 只給訂閱用量，**不給** API key 模式的費用累計。要看當月 API 花費需要：
+OAuth endpoint 只給訂閱用量。要看當月 API 花費需要：
 
-1. 到 console.anthropic.com → Settings → API Keys → 建立 **Admin** 類型 key（注意：跟一般 API key 不同）
+1. 到 console.anthropic.com → Settings → API Keys → 建立 **Admin** 類型 key
 2. 加進 `.env`：`ANTHROPIC_ADMIN_KEY=sk-ant-admin-...`
-3. 在 `_fetch_oauth_usage` 旁邊加新函式：
+3. 加新函式：
 
 ```python
 def _fetch_admin_cost() -> dict | None:
@@ -346,15 +501,15 @@ def _fetch_admin_cost() -> dict | None:
         return None
 ```
 
-把回傳的金額 append 到 `get_usage_status()` 結尾即可。
+OpenAI 那邊有類似的 organization-level usage / cost API（`/v1/organization/usage` 等），需要 Admin Key。實作邏輯一樣。
 
 ### 5-2 cache TTL 調整
 
-`_USAGE_CACHE_TTL = 90` 是保守值。如果你的伺服器只有你一個人按 /status，可以降到 30 秒（更即時）；如果是多人共用 Bot，調 120 秒以上避免 rate limit。
+`_USAGE_CACHE_TTL = 90` 是保守值。私人 Bot 可降到 30 秒（更即時）；多人共用 Bot 調 120 秒以上避免 rate limit。
 
-### 5-3 進度條樣式換成 emoji（手機友善）
+### 5-3 進度條換 emoji（手機友善）
 
-ANSI 在手機顯示不到顏色。如果主要在手機用，把 `_progress_bar_ansi` 換成 emoji 版本：
+ANSI 在 Discord 手機 app 不顯示顏色。手機重度用換 emoji：
 
 ```python
 def _progress_bar_emoji(util: int, width: int = 10) -> str:
@@ -375,15 +530,12 @@ def _progress_bar_emoji(util: int, width: int = 10) -> str:
 
 ### 5-4 加每次 LLM 呼叫的 token 累計
 
-如果你的 Bot 也跑 `claude -p` subprocess，可以追蹤每次的 token 用量寫入 `data/usage_log.json`：
+如果你的 Bot 跑 `claude -p` 或 `codex` subprocess，可追蹤每次的 token 用量寫入 `data/usage_log.json`：
 
 ```python
 USAGE_LOG_PATH = os.path.join(PROJECT_ROOT, "data", "usage_log.json")
-INPUT_PRICE_PER_M = 3.0   # USD per 1M tokens (Sonnet 4.6 pricing)
-OUTPUT_PRICE_PER_M = 15.0
 
-
-def _append_usage(input_tokens: int, output_tokens: int, cost_usd: float):
+def _append_usage(provider: str, input_tokens: int, output_tokens: int, cost_usd: float):
     os.makedirs(os.path.dirname(USAGE_LOG_PATH), exist_ok=True)
     try:
         log = json.loads(open(USAGE_LOG_PATH).read()) if os.path.exists(USAGE_LOG_PATH) else []
@@ -391,6 +543,7 @@ def _append_usage(input_tokens: int, output_tokens: int, cost_usd: float):
         log = []
     log.append({
         "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "provider": provider,  # "claude" / "codex"
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "cost_usd": round(cost_usd, 6),
@@ -399,7 +552,7 @@ def _append_usage(input_tokens: int, output_tokens: int, cost_usd: float):
         json.dump(log, f)
 ```
 
-跑 `claude -p --output-format json` 會回傳含 `usage` 的結構，每次呼叫後抓出來 `_append_usage` 即可。
+`claude -p --output-format json` 跟 codex 都有結構化輸出可抓 token 數。
 
 ---
 
@@ -407,39 +560,41 @@ def _append_usage(input_tokens: int, output_tokens: int, cost_usd: float):
 
 | 症狀 | 可能原因 | 處理 |
 |---|---|---|
-| 401 OAuth authentication is currently not supported | 沒加 `anthropic-beta: oauth-2025-04-20` header | 加上去 |
-| 401 Unauthorized（有加 beta header） | OAuth token 過期 | 重跑 `claude` 重新登入 / refresh token |
-| 429 Too Many Requests | 太快連按 /status | cache 90 秒應該擋掉，若仍發生 → 調高 `_USAGE_CACHE_TTL` |
-| Discord 回 ` ` 空字串 | `get_usage_status()` 例外被吃掉 | 包 try/except 加 logger.error，看 Bot log |
+| Claude 401 OAuth authentication is currently not supported | 沒加 `anthropic-beta: oauth-2025-04-20` header | 加上去 |
+| Claude 401 Unauthorized（有加 beta header） | OAuth token 過期 | 重跑 `claude` 重新登入 / refresh token |
+| Codex 401 Unauthorized | token 過期 / schema 變了 | 重跑 `codex` 登入；print raw auth.json 確認 access_token 路徑 |
+| Codex schema KeyError | 不同 codex-cli 版本 schema 不同 | 加 `print(json.dumps(data, indent=2))` 看實際欄位名再調整 |
+| 429 Too Many Requests | 太快連按 /status | cache 90 秒應擋掉，仍發生 → 調高 `_USAGE_CACHE_TTL` |
+| Discord 回 ` ` 空字串 | 函式例外被吃掉 | 包 try/except 加 logger.error，看 Bot log |
 | 手機看不到顏色 | Discord mobile 不渲染 ANSI | 已知限制，改用 emoji 版進度條 |
-| `~/.claude/.credentials.json` 不存在 | 還沒登入 / 路徑不對（macOS 是 keychain）| Linux/VPS 看 Step 1 處理；Mac 在 Keychain `Claude Code-credentials` |
-| `subscriptionType` 欄位是 unknown | OAuth response 格式可能變了 | 印 `creds` 結構看實際欄位調整 |
-| `five_hour` / `seven_day` 是 null | Pro 訂閱可能只有 5H 沒 7D（看方案）| `if bucket else "Pro 未開放"` 已 fallback |
+| `~/.claude/.credentials.json` / `~/.codex/auth.json` 不存在 | 還沒登入 / 路徑不對（macOS 部分版本可能存 keychain） | 看 Step 1 處理 |
+| `subscriptionType` / `planType` 是 unknown | OAuth response 格式可能變了 | print 結構看實際欄位調整 |
 
 ---
 
 ## 七、限制與未來考量
 
-### 7-1 OAuth endpoint 是未公開 API
+### 7-1 兩家 endpoint 都是未公開 API
 
-`/api/oauth/usage` 不在 [Anthropic 官方 API docs](https://docs.anthropic.com/en/api) 裡，是逆向工程出來的。風險：
+`/api/oauth/usage` 跟 `/backend-api/wham/usage` 都不在官方 API docs 裡。風險：
 
-- Anthropic 可能改 endpoint 結構（欄位名變、新增必填 header）
-- Anthropic 可能直接關掉這個 endpoint
+- 廠商可能改 endpoint 結構（欄位名變、新增必填 header）
+- 廠商可能直接關掉這些 endpoint
 - `anthropic-beta` header 值可能改版本（從 `oauth-2025-04-20` 變新日期）
 
 **建議**：把 endpoint URL 與 beta header 抽成設定，方便未來改：
 
 ```python
-OAUTH_USAGE_URL = os.getenv("OAUTH_USAGE_URL", "https://api.anthropic.com/api/oauth/usage")
-OAUTH_BETA_HEADER = os.getenv("OAUTH_BETA_HEADER", "oauth-2025-04-20")
+CLAUDE_USAGE_URL = os.getenv("CLAUDE_USAGE_URL", "https://api.anthropic.com/api/oauth/usage")
+CLAUDE_BETA_HEADER = os.getenv("CLAUDE_BETA_HEADER", "oauth-2025-04-20")
+CODEX_USAGE_URL = os.getenv("CODEX_USAGE_URL", "https://chatgpt.com/backend-api/wham/usage")
 ```
 
 ### 7-2 Token 安全
 
-`~/.claude/.credentials.json` 含長期 OAuth token。**不要**：
+`~/.claude/.credentials.json` 跟 `~/.codex/auth.json` 都含長期 OAuth token。**不要**：
 
-- 把這檔 commit 進 git（加進 `.gitignore`）
+- 把這些檔 commit 進 git（加進 `.gitignore`）
 - `cat` 印出來 paste 到對話 / 截圖
 - 用 `echo $TOKEN` 暴露在 Bash history
 
@@ -447,19 +602,15 @@ OAUTH_BETA_HEADER = os.getenv("OAUTH_BETA_HEADER", "oauth-2025-04-20")
 
 - chmod 600（只有 owner 可讀）
 - 跨機搬 credentials 用 Python 一次性 base64 pipe，不留 token 在 stdout
-- 萬一外洩 → 立即去 claude.ai 設定重 generate（會 invalidate 舊 token）
+- 萬一外洩 → 立即去對應網站重 generate / 撤銷舊 token
 
 ### 7-3 Discord 字數限制
 
-Discord 單訊息上限 2000 字。`/status` 訊息很短（<500 字）不會撞，但若加月費用 / token log 可能變長 — 加 truncate safety：
+Discord 單訊息上限 2000 字。Claude + Codex 兩段並列訊息約 500 字，遠低於上限。但若加月費用 / token log 可能變長 — 加 truncate safety。
 
-```python
-DISCORD_MAX = 2000
-def _truncate(body: str) -> str:
-    if len(body) <= DISCORD_MAX:
-        return body
-    return body[:DISCORD_MAX - 30] + "\n…（過長已截斷）"
-```
+### 7-4 兩家 API 不同步
+
+Claude 用 `5H + 7D`、Codex 用 `5H + 週` — 「7D」跟「週」可能略有差異（Anthropic 是滾動 7 天，OpenAI 是日曆週？）。本指南把兩個都 label 成「7D」維持視覺一致，實際語意以各家定義為準。
 
 ---
 
@@ -467,13 +618,16 @@ def _truncate(body: str) -> str:
 
 如果你（AI 助手）要按這份指南幫使用者實作 `/status`，依序確認：
 
-- [ ] Step 1：使用者的 `~/.claude/.credentials.json` 已就位（讓 user 自己確認，**不要替他開檔**）
-- [ ] Step 2：bot.py 已加 `_fetch_oauth_usage` + cache 變數
-- [ ] Step 3：加 `_progress_bar_ansi` + `_format_countdown`
-- [ ] Step 4：加 `get_usage_status` 組裝函式
-- [ ] Step 5：在 `on_message` handler 最前面加 `/status` 攔截快路徑
-- [ ] Step 6：請使用者實測 — 在 Discord 輸入 `/status`，看到進度條訊息即成功
-- [ ] **未做動作**：不要替使用者改 `.env` / `.credentials.json`；不要把任何 token 印出來
+- [ ] **Step 1**：使用者擁有的訂閱對應 credentials 已就位（讓 user 自己確認，**不要替他開檔**）
+- [ ] **Step 2**：bot.py 已加路徑常數 + cache 變數
+- [ ] **Step 3**：加 `_fetch_claude_usage`（如果使用者有 Claude 訂閱）
+- [ ] **Step 4**：加 `_fetch_codex_usage`（如果使用者有 Codex 訂閱）
+- [ ] **Step 5**：加 `_progress_bar_ansi` + `_format_countdown_iso` + `_format_countdown_unix`
+- [ ] **Step 6**：加 `_render_claude_section` + `_render_codex_section` + `get_usage_status`
+- [ ] **Step 7**：在 `on_message` handler 最前面加 `/status` 攔截快路徑
+- [ ] **Step 8**：請使用者實測 — 在 Discord 輸入 `/status`，看到進度條訊息即成功
+- [ ] **Codex 第一次跑**：請使用者把 raw response print 出來（不含 token），確認 schema 是否需微調 `_render_codex_section`
+- [ ] **未做動作**：不要替使用者改 `.env` / credentials 檔；不要把任何 token 印出來
 
 如果使用者沒有 Discord Bot 基底架構，先確認他有 `discord.py` + `client.event` 的 `on_message` handler 雛形，再套這份指南。
 
@@ -481,8 +635,10 @@ def _truncate(body: str) -> str:
 
 ## 九、致謝與來源
 
-- **OAuth endpoint 線索**：來自社群討論 + 逆向 claude.ai 前端 fetch
+- **Claude OAuth endpoint 線索**：來自社群討論 + 逆向 claude.ai 前端
+- **Codex usage endpoint** (`/backend-api/wham/usage`)：社群工具 [codex-quota](https://www.knightli.com/en/2026/04/16/codex-quota-cli-web-docker-guide/)、[CodexBar](https://github.com/steipete/CodexBar)、[codex-limit](https://github.com/kajiwara321/codex-limit)、[coding_agent_usage_tracker](https://github.com/Dicklesworthstone/coding_agent_usage_tracker) 已驗證
 - **`anthropic-beta` 必填規則**：實測 401 錯誤訊息發現
+- **Codex auth.json schema**：[OpenAI Codex 官方 docs](https://developers.openai.com/codex/auth) + 社群工具實測
 - **彩虹進度條設計**：參考 cursor-stats / claude-monitor 等社群工具
 - **Discord ANSI code block**：[Discord 官方 markdown 文件](https://gist.github.com/kkrypt0nn/a02506f3712ff2d1c8ca7c9e0aed7c06)
 
@@ -490,4 +646,4 @@ def _truncate(body: str) -> str:
 
 **License**：本指南可自由複製、修改、分享。實作出來的程式碼版權歸實作者本人所有。
 
-**回饋**：發現指南有錯 / 有更好做法 / Anthropic 改了 endpoint，歡迎 fork 改良後分享出來，讓更多人受惠。
+**回饋**：發現指南有錯 / 有更好做法 / 廠商改了 endpoint，歡迎 fork 改良後分享出來，讓更多人受惠。

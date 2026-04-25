@@ -8,7 +8,7 @@
 
 | 食譜 | 一句話說明 | 適合誰 |
 |---|---|---|
-| [Discord `/status` 指令](guides/discord-status.md) | 在 Discord 即時查 Claude Code 訂閱用量（5H / 7D 進度條）| 有 Claude Pro/Max 訂閱 + 自架 Discord Bot 的人 |
+| [Discord `/status` 指令](guides/discord-status.md) | 在 Discord 即時查 AI 訂閱用量（Claude Code + Codex 自動偵測 + 上下並列進度條）| 有 Claude Pro/Max 或 Codex Plus/Pro 訂閱（**至少一個**）+ 自架 Discord Bot 的人 |
 
 > 💡 持續更新中，未來會陸續加 Notion Dashboard、AI 反思日記、一次性提醒系統等其他食譜。
 
