@@ -52,7 +52,7 @@ Whisper（鯨語）是 Tiffany 的個人 AI Agent，主要介面為 Discord Bot�
 
 - GitHub Organization：[@Tiffany-RainyWhale](https://github.com/Tiffany-RainyWhale)（品牌相關 repo 集中區）
 - 個人 GitHub：[@Tiffany-datalab](https://github.com/Tiffany-datalab)
-- 品牌：[鯨生絮語](https://www.instagram.com/rainywhale/)（靈性健康 — 水晶 / 塔羅 / 生命靈數）
+- 品牌：[鯨生絮語](https://www.instagram.com/tiffany_rainywhale/)（靈性健康 — 水晶 / 塔羅 / 生命靈數）
 
 ---
 
